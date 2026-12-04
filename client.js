@@ -255,11 +255,13 @@ window.__ModuleLoader__.load({
       const loadProfile = async () => {
         const r = await jfetch(API_PROFILE, {}, 30000)
         if (r?.ok) setProfile(r)
+        else setProfile({ current: null, profiles: {}, error: r?.error || '读取失败' })
       }
 
       const loadTune = async () => {
         const r = await jfetch(API_TUNE, {}, 30000)
         if (r?.ok) setTune(r)
+        else setTune({ key: {}, suggestions: [], error: r?.error || '读取失败' })
       }
 
       const saveProfile = async () => {
@@ -295,8 +297,10 @@ window.__ModuleLoader__.load({
 
       const runSecurity = async () => {
         setFeatureBusy('security')
+        setSecurity(null)
         const r = await jfetch(API_SECURITY, {}, 60000)
-        setSecurity(r)
+        if (r?.ok) setSecurity(r)
+        else setSecurity({ error: r?.error || '检查失败' })
         setFeatureBusy('')
       }
 
@@ -400,7 +404,7 @@ window.__ModuleLoader__.load({
                   ok: profile.current.saved ? profile.current.saved.matches : null,
                 }),
               )
-            : h('div', { style: S.sub }, '读取中…'),
+            : h('div', { style: S.sub }, profile?.error ? `读取失败：${profile.error}` : '读取中…'),
           h('div', { style: { ...S.row, marginTop: '8px' } },
             h('button', { style: S.btn, disabled: !!featureBusy, onClick: saveProfile }, featureBusy === 'profile' ? '保存中…' : '给当前网络建档'),
             h('button', { style: S.btn, disabled: !!featureBusy, onClick: loadProfile }, '刷新'),
@@ -440,28 +444,32 @@ window.__ModuleLoader__.load({
         h('div', { style: S.card },
           h('div', { style: S.cardTitle }, '安全（表面体检）'),
           security
-            ? h('div', null,
-                h(KV, {
-                  label: 'TLS',
-                  value: security.tls?.ok
-                    ? `${security.tls.issuer || '?'} · ${security.tls.days === null ? '有效期未知' : `${security.tls.days} 天后到期`}`
-                    : `失败：${security.tls?.error || '?'}`,
-                  ok: !!security.tls?.ok,
-                }),
-                h(KV, {
-                  label: 'DNS 一致性',
-                  value: security.dnsConsistency?.verdict || '?',
-                  ok: security.dnsConsistency ? !security.dnsConsistency.suspicious : null,
-                }),
-                h(KV, { label: '系统代理', value: security.proxyVpn?.proxyEnabled ? `开（${security.proxyVpn.proxyServer || ''}）` : '关', ok: security.proxyVpn ? !security.proxyVpn.proxyEnabled : null }),
-                h(KV, { label: 'VPN 网卡', value: security.proxyVpn?.vpnAdapters?.length ? security.proxyVpn.vpnAdapters.map((v) => v.name).join(', ') : '无' }),
-                h(KV, { label: '网络类型', value: security.kindLabel }),
-                (security.risks || []).length
-                  ? h('div', { style: { marginTop: '6px' } },
-                      security.risks.map((r, i) => h('div', { key: i, style: { fontSize: '12px', color: '#c23b3b' } }, `⚠️ ${r}`)),
-                    )
-                  : h('div', { style: { ...S.sub, marginTop: '6px' } }, '没有发现明显表面风险'),
-              )
+            ? (security.error
+                ? h('div', { style: S.sub }, `检查失败：${security.error}`)
+                : h('div', null,
+                    h(KV, {
+                      label: 'TLS',
+                      value: security.tls?.ok
+                        ? `${security.tls.issuer || '?'} · ${security.tls.days === null ? '有效期未知' : `${security.tls.days} 天后到期`}`
+                        : security.tls?.kind === 'untrusted'
+                          ? '⚠️ 证书不受信任'
+                          : `失败：${security.tls?.error || '?'}`,
+                      ok: !!security.tls?.ok,
+                    }),
+                    h(KV, {
+                      label: 'DNS 一致性',
+                      value: security.dnsConsistency?.verdict || '?',
+                      ok: security.dnsConsistency ? !security.dnsConsistency.suspicious : null,
+                    }),
+                    h(KV, { label: '系统代理', value: security.proxyVpn?.proxyEnabled ? `开（${security.proxyVpn.proxyServer || ''}）` : '关', ok: security.proxyVpn ? !security.proxyVpn.proxyEnabled : null }),
+                    h(KV, { label: 'VPN 网卡', value: security.proxyVpn?.vpnAdapters?.length ? security.proxyVpn.vpnAdapters.map((v) => v.name).join(', ') : '无' }),
+                    h(KV, { label: '网络类型', value: security.kindLabel }),
+                    (security.risks || []).length
+                      ? h('div', { style: { marginTop: '6px' } },
+                          security.risks.map((r, i) => h('div', { key: i, style: { fontSize: '12px', color: '#c23b3b' } }, `⚠️ ${r}`)),
+                        )
+                      : h('div', { style: { ...S.sub, marginTop: '6px' } }, '没有发现明显表面风险'),
+                  ))
             : h('div', { style: S.sub }, '还没检查。检查 TLS 证书、不同 DNS 解析一致性、系统代理/VPN。'),
           h('div', { style: { ...S.row, marginTop: '8px' } },
             h('button', { style: S.btn, disabled: !!featureBusy, onClick: runSecurity }, featureBusy === 'security' ? '检查中…' : '安全检查'),
@@ -472,12 +480,14 @@ window.__ModuleLoader__.load({
         h('div', { style: S.card },
           h('div', { style: S.cardTitle }, '稳定性建议（只读）'),
           tune
-            ? h('div', null,
-                h(KV, { label: 'MIMO 节能', value: tune.key?.mimo || '—' }),
-                h(KV, { label: '漫游主动性', value: tune.key?.roaming || '—' }),
-                h(KV, { label: '吞吐量助推器', value: tune.key?.booster || '—' }),
-                (tune.suggestions || []).map((s, i) => h('div', { key: i, style: S.note }, `· ${s}`)),
-              )
+            ? (tune.error
+                ? h('div', { style: S.sub }, `读取失败：${tune.error}`)
+                : h('div', null,
+                    h(KV, { label: 'MIMO 节能', value: tune.key?.mimo || '—' }),
+                    h(KV, { label: '漫游主动性', value: tune.key?.roaming || '—' }),
+                    h(KV, { label: '吞吐量助推器', value: tune.key?.booster || '—' }),
+                    (tune.suggestions || []).map((s, i) => h('div', { key: i, style: S.note }, `· ${s}`)),
+                  ))
             : h('div', { style: S.sub }, '读取中…'),
         ),
 

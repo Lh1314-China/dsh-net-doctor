@@ -24,9 +24,9 @@ import { promisify } from 'node:util'
 import { Resolver } from 'node:dns'
 import net from 'node:net'
 import tls from 'node:tls'
-import { writeFileSync, readFileSync, rmSync, mkdtempSync, mkdirSync } from 'node:fs'
+import { writeFileSync, readFileSync, rmSync, mkdtempSync, mkdirSync, renameSync, existsSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, isAbsolute } from 'node:path'
 
 const execFileAsync = promisify(execFile)
 const IS_WIN = process.platform === 'win32'
@@ -55,7 +55,8 @@ const textOutput = {
 // ── 配置 ─────────────────────────────────────────────────
 
 // 数据目录跟着 DSH_HOME 走：第二实例/测试实例各用各的，不串主实例的数据。
-const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
+// 只认绝对路径；相对路径会随进程 CWD 漂移，回落默认。
+const DSH_HOME = process.env.DSH_HOME && isAbsolute(process.env.DSH_HOME) ? process.env.DSH_HOME : join(homedir(), '.dsh')
 const CONFIG_DIR = join(DSH_HOME, 'net-doctor')
 const CONFIG_PATH = join(CONFIG_DIR, 'config.json')
 const PROFILE_PATH = join(CONFIG_DIR, 'networks.json')
@@ -70,19 +71,29 @@ const DEFAULTS = {
 }
 
 function readConfig() {
+  let merged
   try {
-    const raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
-    return { ...DEFAULTS, ...raw }
+    merged = { ...DEFAULTS, ...JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) }
   } catch {
-    return { ...DEFAULTS }
+    merged = { ...DEFAULTS }
   }
+  // 脏 host 不能把 /status /security 一起废掉：读的时候兜底回默认
+  try {
+    merged.host = assertHost(merged.host)
+  } catch {
+    merged.host = DEFAULTS.host
+  }
+  return merged
 }
 
 function writeConfig(patch) {
   const next = { ...readConfig(), ...patch }
   try {
     mkdirSync(CONFIG_DIR, { recursive: true })
-    writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8')
+    // tmp + rename：和档案同一套可靠性，避免写一半留下残缺 JSON
+    const tmp = `${CONFIG_PATH}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    renameSync(tmp, CONFIG_PATH)
   } catch (e) {
     // 写失败要说出来，不能假装已保存
     throw new Error(`配置写盘失败：${e?.message ?? e}`)
@@ -112,6 +123,19 @@ function assertInterface(value) {
   }
   if (!/^[\p{L}\p{N}._\- ]+$/u.test(s)) {
     throw new Error(`网卡名不合法：${s}`)
+  }
+  return s
+}
+
+/**
+ * 体检目标域名：只允许域名/IPv4 字面量。
+ * 防止 host 参数被用来做任意域名解析探测，或对任意 443 主机做 TLS 指纹。
+ */
+function assertHost(value) {
+  const s = String(value ?? '').trim()
+  if (!s || s.length > 253) throw new Error(`host 不合法：${s || '(空)'}`)
+  if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/.test(s)) {
+    throw new Error(`host 不合法：${s}`)
   }
   return s
 }
@@ -192,14 +216,27 @@ async function pingStats(target, count = 3) {
   }
 }
 
-function dnsProbe(domain, server) {
+function dnsProbe(domain, server, timeoutMs = 4000) {
   return new Promise((resolve) => {
-    const resolver = new Resolver()
+    // tries: 2 —— 单包丢失不该直接判成「解析失败」（会被自动切换当成断网）
+    const resolver = new Resolver({ timeout: 2000, tries: 2 })
     if (server) resolver.setServers([server])
     const started = process.hrtime.bigint()
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { resolver.cancel() } catch { /* best effort */ }
+      finish({ ok: false, ms: timeoutMs, addrs: [], err: 'TIMEOUT' })
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
     resolver.resolve4(domain, (err, addrs) => {
+      clearTimeout(timer)
       const ms = Math.round(Number(process.hrtime.bigint() - started) / 1e6)
-      resolve({ ok: !err, ms, addrs: addrs ?? [], err: err ? err.code || String(err) : null })
+      finish({ ok: !err, ms, addrs: addrs ?? [], err: err ? err.code || String(err) : null })
     })
   })
 }
@@ -263,7 +300,7 @@ function clearCache() {
 
 async function collectStatus({ host, iface, fresh = false } = {}) {
   const cfg = readConfig()
-  const domain = String(host || cfg.host || 'api.deepseek.com').trim()
+  const domain = assertHost(host || cfg.host || 'api.deepseek.com')
   const ifaceName = assertInterface(iface || cfg.interfaceName)
 
   if (!fresh && cache.data && cache.host === domain && cache.iface === ifaceName && Date.now() - cache.at < CACHE_TTL_MS) {
@@ -555,8 +592,17 @@ async function rollbackDns({ iface } = {}) {
 function readProfiles() {
   try {
     const raw = JSON.parse(readFileSync(PROFILE_PATH, 'utf8'))
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-  } catch {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
+    // 合法 JSON 但是数组/标量：同样走备份，别让下一次 save 把它覆盖掉
+    throw new Error('档案不是对象')
+  } catch (e) {
+    // 解析失败时不静默吞掉：先把坏文件改名备份，避免下一次 save 覆盖用户数据
+    if (existsSync(PROFILE_PATH)) {
+      try {
+        renameSync(PROFILE_PATH, `${PROFILE_PATH}.corrupt-${Date.now()}`)
+        console.error(`[dsh-net-doctor] networks.json 损坏（${e?.message ?? e}），已备份为 .corrupt-<ts>`)
+      } catch { /* 备份失败也只能回落空 */ }
+    }
     return {}
   }
 }
@@ -564,7 +610,10 @@ function readProfiles() {
 function writeProfiles(profiles) {
   try {
     mkdirSync(CONFIG_DIR, { recursive: true })
-    writeFileSync(PROFILE_PATH, JSON.stringify(profiles, null, 2), 'utf8')
+    // tmp + rename，避免写一半留下残缺 JSON；tmp 名带 pid + 随机，防两个写者互踩
+    const tmp = `${PROFILE_PATH}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+    writeFileSync(tmp, JSON.stringify(profiles, null, 2), 'utf8')
+    renameSync(tmp, PROFILE_PATH)
   } catch (e) {
     throw new Error(`档案写盘失败：${e?.message ?? e}`)
   }
@@ -580,13 +629,23 @@ const NETWORK_LABELS = {
   unknown: '未知网络',
 }
 
+function isPrivateGateway(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip || ''))
+  if (!m) return false
+  const a = Number(m[1])
+  const b = Number(m[2])
+  // 10/8 整段、172.16/12、192.168/16 —— 之前把 10.0. 写死，10.37.x 这类全漏判
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
 function classifyNetwork({ wifi, gateway } = {}) {
   const ssid = String(wifi?.ssid || '')
   const auth = String(wifi?.authentication || '')
-  if (/enterprise|802\.1x|eap/i.test(auth)) return 'campus'
-  if (/^open$|none/i.test(auth)) return 'public'
+  // 中文 netsh 输出是「身份验证: WPA2 - 企业」「开放式」，原来的英文词表在中文机上整块失效
+  if (/enterprise|802\.1x|eap|企业/i.test(auth)) return 'campus'
+  if (/^open$|none|开放式|无身份验证|无认证/i.test(auth)) return 'public'
   if (/iphone|androidap|hotspot|personal hotspot|个人热点|热点|redmi|huawei|xiaomi|oppo|vivo|realme/i.test(ssid)) return 'hotspot'
-  if (/^(192\.168\.|10\.0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(gateway || ''))) return 'home'
+  if (isPrivateGateway(gateway)) return 'home'
   if (ssid) return 'wifi'
   return 'unknown'
 }
@@ -620,10 +679,20 @@ async function currentNetwork(iface) {
 
 async function saveCurrentProfile({ iface, primary, secondary } = {}) {
   const net = await currentNetwork(assertInterface(iface))
-  const dns = [assertIPv4(primary, 'primary')]
-  if (secondary) dns.push(assertIPv4(secondary, 'secondary'))
+  const dns = []
+  if (primary) {
+    // 显式传参才覆盖；默认存这个网络真实读到的 DNS（而不是插件配置里的默认值）
+    dns.push(assertIPv4(primary, 'primary'))
+    if (secondary) dns.push(assertIPv4(secondary, 'secondary'))
+  } else {
+    for (const ip of net.dns) {
+      assertIPv4(ip, 'dns')
+      dns.push(ip)
+    }
+  }
+  if (!dns.length) throw new Error('当前网络没有可保存的 DNS（DHCP 未下发？）')
   const profiles = readProfiles()
-  profiles[net.key] = {
+  const entry = {
     key: net.key,
     kind: net.kind,
     label: net.label,
@@ -632,8 +701,10 @@ async function saveCurrentProfile({ iface, primary, secondary } = {}) {
     updatedAt: new Date().toISOString(),
     autoApply: profiles[net.key]?.autoApply === true,
   }
+  // 用 defineProperty：SSID 恰好叫 __proto__ 时，普通赋值会静默改原型而不是写档案
+  Object.defineProperty(profiles, net.key, { value: entry, enumerable: true, configurable: true, writable: true })
   writeProfiles(profiles)
-  return { ok: true, key: net.key, entry: profiles[net.key], count: Object.keys(profiles).length }
+  return { ok: true, key: net.key, entry, count: Object.keys(profiles).length }
 }
 
 async function applyProfile({ iface, key } = {}) {
@@ -697,7 +768,8 @@ function tlsCheck(host, port = 443, timeoutMs = 8000) {
         const days = validTo ? Math.round((validTo.getTime() - Date.now()) / 86_400_000) : null
         finish({
           ok: true,
-          subject: cert?.subject?.CN || null,
+          subject: cert?.subject?.CN || cert?.subjectaltname || null,
+          san: cert?.subjectaltname || null,
           issuer: cert?.issuer?.O || cert?.issuer?.CN || null,
           validTo: cert?.valid_to || null,
           days,
@@ -707,8 +779,18 @@ function tlsCheck(host, port = 443, timeoutMs = 8000) {
       }
       socket.destroy()
     })
-    socket.on('error', (e) => finish({ ok: false, error: e.code || String(e.message) }))
-    socket.on('timeout', () => { socket.destroy(); finish({ ok: false, error: 'timeout' }) })
+    socket.on('error', (e) => {
+      const code = String(e?.code || '')
+      // 证书问题（中间人/伪造证书）和网络不可达必须分开报
+      const untrusted = /CERT|UNABLE_TO_VERIFY|SELF_SIGNED|DEPTH_ZERO|HOSTNAME_MISMATCH/i.test(code)
+      finish({
+        ok: false,
+        kind: untrusted ? 'untrusted' : 'unreachable',
+        code,
+        error: untrusted ? '证书不受信任（可能被中间人替换）' : code || String(e?.message ?? e),
+      })
+    })
+    socket.on('timeout', () => { socket.destroy(); finish({ ok: false, kind: 'unreachable', code: 'TIMEOUT', error: 'timeout' }) })
   })
 }
 
@@ -718,16 +800,36 @@ function isPrivateAddress(ip) {
   return PRIVATE_IP.test(String(ip || ''))
 }
 
-async function dnsConsistency(domain) {
-  const servers = ['223.5.5.5', '223.6.6.6', '10.128.0.223']
+async function dnsConsistency(domain, iface) {
+  // 不再硬编码校园 DNS：出校后它会超时，而且不该把内网 DNS 带进公开包。
+  // 默认 = 系统当前配置的 DNS + 两个公共解析器；并发探测，单台 3 秒硬超时。
+  let current = []
+  try {
+    current = (await dnsConfig(assertInterface(iface))).servers
+  } catch { /* 读不到就只用公共 */ }
+  // 先保两个公共解析器，再用系统 DNS 补位——否则机器自带 4 个以上 DNS 时，
+  // 一致性检测会退化成「自己跟自己比」，永远报正常。
+  const servers = [...new Set([
+    '223.5.5.5',
+    '119.29.29.29',
+    ...current.filter((s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s)),
+  ])].slice(0, 4)
   const targets = [domain, 'www.baidu.com']
-  const rows = []
+  const jobs = []
   for (const t of targets) {
     for (const s of servers) {
-      const r = await dnsProbe(t, s)
-      rows.push({ domain: t, server: s, ok: r.ok, addrs: r.ok ? [...r.addrs].sort() : [], error: r.ok ? null : r.err })
+      jobs.push(
+        dnsProbe(t, s).then((r) => ({
+          domain: t,
+          server: s,
+          ok: r.ok,
+          addrs: r.ok ? [...r.addrs].sort() : [],
+          error: r.ok ? null : r.err,
+        })),
+      )
     }
   }
+  const rows = await Promise.all(jobs)
   const privateHits = []
   for (const row of rows) {
     for (const ip of row.addrs) {
@@ -780,19 +882,22 @@ async function proxyVpnStatus() {
 
 async function securityCheck({ host, iface } = {}) {
   const cfg = readConfig()
-  const domain = String(host || cfg.host || 'api.deepseek.com').trim()
+  const domain = assertHost(host || cfg.host || 'api.deepseek.com')
   const ifaceName = assertInterface(iface || cfg.interfaceName)
   const gateway = await getGateway(ifaceName)
   const [tlsInfo, consistency, proxyVpn, wifi] = await Promise.all([
     tlsCheck(domain),
-    dnsConsistency(domain),
+    dnsConsistency(domain, ifaceName),
     proxyVpnStatus(),
     wifiInfo(),
   ])
   const kind = classifyNetwork({ wifi, gateway })
   const risks = []
-  if (!tlsInfo.ok) risks.push(`TLS 连接失败：${tlsInfo.error}`)
-  else if (tlsInfo.days !== null && tlsInfo.days < 0) risks.push('证书已过期')
+  if (!tlsInfo.ok) {
+    // 证书问题与网络不可达分开报：中间人替换不能被说成「连不上」
+    if (tlsInfo.kind === 'untrusted') risks.push(`TLS 证书不受信任：${tlsInfo.error}`)
+    else risks.push(`TLS 连接失败：${tlsInfo.error}`)
+  } else if (tlsInfo.days !== null && tlsInfo.days < 0) risks.push('证书已过期')
   else if (tlsInfo.days !== null && tlsInfo.days < 14) risks.push(`证书将在 ${tlsInfo.days} 天后过期`)
   if (consistency.suspicious) risks.push(consistency.verdict.replace(/^⚠️\s*/, ''))
   if (proxyVpn.proxyEnabled) risks.push('系统代理已开启（流量经过本地代理）')
@@ -851,6 +956,12 @@ async function tuneCheck(iface) {
   }
 }
 
+function errStatus(e) {
+  const m = String(e?.message ?? e)
+  // 参数错误用 400，别让面板把「填错了」显示成「服务端故障」
+  return /不合法|含非法字符|过长|IPv4|host/.test(m) ? 400 : 500
+}
+
 // ── HTTP 面板接口 ────────────────────────────────────────
 
 const sendJson = (res, data, status = 200) => {
@@ -889,7 +1000,7 @@ function mountRoutes(server) {
           })
           return sendJson(res, data)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -901,7 +1012,7 @@ function mountRoutes(server) {
         if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
-          const domain = String(url.searchParams.get('domain') || readConfig().host || 'api.deepseek.com').trim()
+          const domain = assertHost(url.searchParams.get('domain') || readConfig().host || 'api.deepseek.com')
           const raw = url.searchParams.get('servers')
           const servers = raw
             ? raw.split(',').map((s) => assertIPv4(s, 'servers')).slice(0, 8)
@@ -909,7 +1020,7 @@ function mountRoutes(server) {
           const out = await benchmarkDns(domain, servers)
           return sendJson(res, { ok: true, domain, rows: out.rows })
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -929,7 +1040,7 @@ function mountRoutes(server) {
           })
           return sendJson(res, out)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -944,7 +1055,7 @@ function mountRoutes(server) {
           const out = await rollbackDns({ iface: url.searchParams.get('iface') || readConfig().interfaceName })
           return sendJson(res, out)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -965,11 +1076,11 @@ function mountRoutes(server) {
             else if (key === 'autoCheckSec') patch.autoCheckSec = Math.min(600, Math.max(30, Number(raw) || 60))
             else if (key === 'primary' || key === 'secondary') patch[key] = raw ? assertIPv4(raw, key) : ''
             else if (key === 'interfaceName') patch.interfaceName = assertInterface(raw)
-            else if (key === 'host') patch.host = String(raw).trim()
+            else if (key === 'host') patch.host = assertHost(raw)
           }
           return sendJson(res, { ok: true, config: writeConfig(patch) })
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -990,8 +1101,8 @@ function mountRoutes(server) {
           if (action === 'save') {
             const out = await saveCurrentProfile({
               iface,
-              primary: url.searchParams.get('primary') || readConfig().primary,
-              secondary: url.searchParams.get('secondary') ?? readConfig().secondary,
+              primary: url.searchParams.get('primary') || undefined,
+              secondary: url.searchParams.get('secondary') || undefined,
             })
             return sendJson(res, out)
           }
@@ -1001,7 +1112,7 @@ function mountRoutes(server) {
           }
           return deny(res, 'unknown action', 400)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -1010,13 +1121,14 @@ function mountRoutes(server) {
       path: '/__net-doctor/speed',
       handler: async (req, res) => {
         if (!guard(req, res)) return
-        if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+        // 只放行 GET：HEAD 也会让 speedTest 走 GET 下 2MB，等于给跨站子资源请求留了烧流量的口子
+        if (req.method !== 'GET') return deny(res, 'method not allowed', 405)
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
           const out = await speedTest({ bytes: Number(url.searchParams.get('bytes')) || 2_000_000 })
           return sendJson(res, out)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -1034,7 +1146,7 @@ function mountRoutes(server) {
           })
           return sendJson(res, out)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -1049,7 +1161,7 @@ function mountRoutes(server) {
           const out = await tuneCheck(url.searchParams.get('iface') || readConfig().interfaceName)
           return sendJson(res, out)
         } catch (e) {
-          return deny(res, String(e?.message ?? e), 500)
+          return deny(res, String(e?.message ?? e), errStatus(e))
         }
       },
     }),
@@ -1072,10 +1184,10 @@ async function doCheck(args = {}) {
 
 async function doBenchmark(args = {}) {
   if (!IS_WIN) return NOT_WIN
-  const domain = String(args.domain || 'api.deepseek.com').trim()
+  const domain = assertHost(args.domain || 'api.deepseek.com')
   const servers = Array.isArray(args.servers) && args.servers.length
     ? args.servers.map((s) => assertIPv4(s, 'servers')).slice(0, 8)
-    : ['223.5.5.5', '119.29.29.29', '10.128.0.223']
+    : ['223.5.5.5', '119.29.29.29']
   const out = await benchmarkDns(domain, servers)
   return out.text
 }
@@ -1152,11 +1264,7 @@ async function doProfile(args = {}) {
   }
 
   if (action === 'save') {
-    const out = await saveCurrentProfile({
-      iface,
-      primary: args.primary || cfg.primary,
-      secondary: args.secondary ?? cfg.secondary,
-    })
+    const out = await saveCurrentProfile({ iface, primary: args.primary, secondary: args.secondary })
     return [
       `已保存网络档案：${out.key}`,
       `类型：${out.entry.label}`,
@@ -1204,7 +1312,7 @@ async function doSecurity(args = {}) {
     '[TLS]',
     t.ok
       ? `  ${out.host} 证书：${t.subject || '?'} · 颁发者 ${t.issuer || '?'} · ${t.days === null ? '有效期未知' : `${t.days} 天后到期`}`
-      : `  连接失败：${t.error}`,
+      : `${t.kind === 'untrusted' ? '⚠️ 证书不受信任' : '连接失败'}：${t.error}`,
     '',
     '[DNS 一致性]',
     ...out.dnsConsistency.rows.map((r) => `  ${r.domain.padEnd(18)} ${r.server.padEnd(13)} ${r.ok ? r.addrs.join(', ') : `失败（${r.error}）`}`),
@@ -1275,7 +1383,7 @@ export function apply(ctx) {
             servers: {
               type: 'array',
               items: { type: 'string' },
-              description: '要对比的 DNS 服务器 IPv4 列表（最多 8 台），默认 223.5.5.5 / 119.29.29.29 / 10.128.0.223',
+              description: '要对比的 DNS 服务器 IPv4 列表（最多 8 台），默认 223.5.5.5 / 119.29.29.29',
             },
           },
           additionalProperties: false,
@@ -1306,14 +1414,14 @@ export function apply(ctx) {
       },
       {
         name: 'net_profile',
-        description: '网络档案：识别当前网络类型（校园/家庭/热点/公共），保存当前网络的 DNS；action=apply 时套用某个已存档案（需要 UAC）。',
+        description: '网络档案：识别当前网络类型（校园/家庭/热点/公共），保存当前网络真实读到的 DNS；action=apply 时套用某个已存档案（需要 UAC）。',
         parameters: {
           type: 'object',
           properties: {
             action: { type: 'string', enum: ['show', 'list', 'save', 'apply'], description: '默认 show' },
             key: { type: 'string', description: 'apply 时的档案 key（通常是 SSID）' },
-            primary: { type: 'string', description: 'save 时的主 DNS，默认取插件配置' },
-            secondary: { type: 'string', description: 'save 时的备用 DNS，默认取插件配置' },
+            primary: { type: 'string', description: 'save 时可选覆盖主 DNS；不传则存当前网络真实读到的 DNS' },
+            secondary: { type: 'string', description: 'save 时可选覆盖备用 DNS；不传则存当前网络真实读到的 DNS' },
             interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
           },
           additionalProperties: false,

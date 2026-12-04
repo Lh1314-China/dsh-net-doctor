@@ -1,6 +1,6 @@
 {
   "name": "dsh-net-doctor",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Windows network diagnostics for DeepSeek Harness: health checks, DNS benchmark/switch, network profiles, speed test, TLS/proxy/VPN security check and adapter stability advice.",
   "type": "module",
   "exports": {
