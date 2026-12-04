@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "网络听诊器",
+    "description": "体检网关、公网、DNS、TCP 与无线状态；左侧栏面板可看诊断、一键回滚、自动检测和自动切换。",
+    "detail": "docs/DETAIL.md"
+  }
+}
