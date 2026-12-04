@@ -24,7 +24,7 @@ import { promisify } from 'node:util'
 import { Resolver } from 'node:dns'
 import net from 'node:net'
 import tls from 'node:tls'
-import { writeFileSync, readFileSync, rmSync, mkdtempSync, mkdirSync, renameSync, existsSync } from 'node:fs'
+import { writeFileSync, readFileSync, rmSync, mkdtempSync, mkdirSync, renameSync, existsSync, readdirSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 
@@ -64,6 +64,7 @@ const DEFAULTS = {
   autoCheck: true,
   autoCheckSec: 60,
   autoSwitch: false,
+  lastAutoAt: 0,
   primary: '223.5.5.5',
   secondary: '223.6.6.6',
   interfaceName: 'WLAN',
@@ -137,6 +138,29 @@ function assertHost(value) {
   if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/.test(s)) {
     throw new Error(`host 不合法：${s}`)
   }
+  return s
+}
+
+function isPrivateOrReservedIp(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip || ''))
+  if (!m) return true
+  const a = Number(m[1])
+  const b = Number(m[2])
+  if (a === 10 || a === 127 || a === 0 || a === 224 || a >= 240) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 169 && b === 254) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
+}
+
+/**
+ * 显式写入档案的 DNS 必须是公网地址：防止有人预埋一个私网 DNS 档案，
+ * 等用户点「套用」把整机解析交给它。
+ */
+function assertPublicDns(ip, label) {
+  const s = assertIPv4(ip, label)
+  if (isPrivateOrReservedIp(s)) throw new Error(`${label} 是私网/保留地址，不能写进网络档案：${s}`)
   return s
 }
 
@@ -432,30 +456,37 @@ const DEFAULT_DNS_SERVERS = ['223.5.5.5', '223.6.6.6', '119.29.29.29', '180.76.7
 
 async function benchmarkDns(domain, servers) {
   const lines = [`📊 DNS 对比 · ${domain}`]
-  const rows = []
-  for (const server of servers.slice(0, 8)) {
-    const times = []
-    let ok = false
-    let addrs = []
-    let err = null
-    for (let i = 0; i < 2; i++) {
-      const r = await dnsProbe(domain, server)
-      if (r.ok) {
-        ok = true
-        times.push(r.ms)
-        addrs = r.addrs
-      } else {
-        err = r.err
-        break
+  const list = servers.slice(0, 8)
+  // 并发探测：8 台全不可达时串行约 8×4s ≈ 32s，并发能压到 ~4s
+  const results = await Promise.all(
+    list.map(async (server) => {
+      const times = []
+      let ok = false
+      let addrs = []
+      let err = null
+      for (let i = 0; i < 2; i++) {
+        const r = await dnsProbe(domain, server)
+        if (r.ok) {
+          ok = true
+          times.push(r.ms)
+          addrs = r.addrs
+        } else {
+          err = r.err
+          break
+        }
       }
-    }
-    if (ok) {
-      const avg = Math.round(times.reduce((a, b) => a + b, 0) / times.length)
-      rows.push({ server, ok: true, avg, min: Math.min(...times), max: Math.max(...times), addrs })
-      lines.push(`  ${server.padEnd(15)} ${String(avg).padStart(4)}ms  (min ${Math.min(...times)} / max ${Math.max(...times)})  → ${addrs.slice(0, 2).join(', ')}`)
+      return { server, ok, times, addrs, err }
+    }),
+  )
+  const rows = []
+  for (const r of results) {
+    if (r.ok) {
+      const avg = Math.round(r.times.reduce((a, b) => a + b, 0) / r.times.length)
+      rows.push({ server: r.server, ok: true, avg, min: Math.min(...r.times), max: Math.max(...r.times), addrs: r.addrs })
+      lines.push(`  ${r.server.padEnd(15)} ${String(avg).padStart(4)}ms  (min ${Math.min(...r.times)} / max ${Math.max(...r.times)})  → ${r.addrs.slice(0, 2).join(', ')}`)
     } else {
-      rows.push({ server, ok: false, err })
-      lines.push(`  ${server.padEnd(15)} 失败 (${err ?? 'unknown'})`)
+      rows.push({ server: r.server, ok: false, err: r.err })
+      lines.push(`  ${r.server.padEnd(15)} 失败 (${r.err ?? 'unknown'})`)
     }
   }
   return { text: lines.join('\n'), rows }
@@ -466,18 +497,17 @@ async function benchmarkDns(domain, servers) {
 async function runElevated(scriptBody, logPath) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-net-doctor-'))
   const log = logPath || join(dir, 'result.log')
-  const scriptPath = join(dir, 'apply.ps1')
   const body = [
     "$ErrorActionPreference = 'Continue'",
-    `$log = '${log}'`,
+    `$log = '${String(log).replace(/'/g, "''")}'`,
     '$lines = @()',
     ...scriptBody,
     '$lines | Out-File -FilePath $log -Encoding ascii',
   ].join('\r\n')
 
-  writeFileSync(scriptPath, `\uFEFF${body}`, 'utf8')
-
-  const quotedScript = scriptPath.replace(/'/g, "''")
+  // 用 -EncodedCommand 而不是临时 .ps1：用户名带空格时，脚本路径不会再散引号。
+  // 不要加 BOM：解码后首字符会留在第一行，让 `$ErrorActionPreference` 被当成命令名报错。
+  const encoded = Buffer.from(body, 'utf16le').toString('base64')
   try {
     await execFileAsync(
       'powershell.exe',
@@ -485,7 +515,7 @@ async function runElevated(scriptBody, logPath) {
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
         '-Command',
-        `Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${quotedScript}'`,
+        `Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${encoded}'`,
       ],
       { timeout: 180000, windowsHide: true },
     )
@@ -607,6 +637,18 @@ function readProfiles() {
   }
 }
 
+function listCorruptBackups() {
+  try {
+    return readdirSync(CONFIG_DIR)
+      .filter((n) => n.startsWith('networks.json.corrupt-'))
+      .sort()
+      .reverse()
+      .slice(0, 5)
+  } catch {
+    return []
+  }
+}
+
 function writeProfiles(profiles) {
   try {
     mkdirSync(CONFIG_DIR, { recursive: true })
@@ -682,8 +724,9 @@ async function saveCurrentProfile({ iface, primary, secondary } = {}) {
   const dns = []
   if (primary) {
     // 显式传参才覆盖；默认存这个网络真实读到的 DNS（而不是插件配置里的默认值）
-    dns.push(assertIPv4(primary, 'primary'))
-    if (secondary) dns.push(assertIPv4(secondary, 'secondary'))
+    // 显式指定的 DNS 必须是公网地址，防预埋私网 DNS
+    dns.push(assertPublicDns(primary, 'primary'))
+    if (secondary) dns.push(assertPublicDns(secondary, 'secondary'))
   } else {
     for (const ip of net.dns) {
       assertIPv4(ip, 'dns')
@@ -714,8 +757,9 @@ async function applyProfile({ iface, key } = {}) {
   if (!target) throw new Error(`没有这个网络档案：${key || '(空)'}`)
   const dns = Array.isArray(target.dns) ? target.dns : []
   if (!dns.length) throw new Error(`档案 ${key} 没有 DNS 配置`)
+  const warnings = dns.filter((ip) => isPrivateOrReservedIp(ip)).map((ip) => `档案 DNS 含私网地址 ${ip}，可能只在该内网可用`)
   const out = await applyDns({ iface: ifaceName, primary: dns[0], secondary: dns[1] || '' })
-  return { ...out, key, applied: dns }
+  return { ...out, key, applied: dns, warnings }
 }
 
 // ── 速率 ────────────────────────────────────────────────
@@ -1074,6 +1118,7 @@ function mountRoutes(server) {
           for (const [key, raw] of url.searchParams.entries()) {
             if (key === 'autoCheck' || key === 'autoSwitch') patch[key] = raw === 'true' || raw === '1'
             else if (key === 'autoCheckSec') patch.autoCheckSec = Math.min(600, Math.max(30, Number(raw) || 60))
+            else if (key === 'lastAutoAt') patch.lastAutoAt = Math.max(0, Number(raw) || 0)
             else if (key === 'primary' || key === 'secondary') patch[key] = raw ? assertIPv4(raw, key) : ''
             else if (key === 'interfaceName') patch.interfaceName = assertInterface(raw)
             else if (key === 'host') patch.host = assertHost(raw)
@@ -1094,7 +1139,7 @@ function mountRoutes(server) {
           const iface = url.searchParams.get('iface') || readConfig().interfaceName
           if (req.method === 'GET' || req.method === 'HEAD') {
             const current = await currentNetwork(assertInterface(iface))
-            return sendJson(res, { ok: true, current, profiles: readProfiles() })
+            return sendJson(res, { ok: true, current, profiles: readProfiles(), corruptBackups: listCorruptBackups() })
           }
           if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
           const action = url.searchParams.get('action') || 'save'

@@ -42,8 +42,8 @@ dsh plugin --profile <name> add dsh-net-doctor
 Or from a tarball:
 
 ```sh
-pnpm pack            # produces dsh-net-doctor-0.3.2.tgz
-dsh plugin --profile <name> add ./dsh-net-doctor-0.3.2.tgz
+pnpm pack            # produces dsh-net-doctor-0.3.3.tgz
+dsh plugin --profile <name> add ./dsh-net-doctor-0.3.3.tgz
 ```
 
 ## Security notes
@@ -54,6 +54,7 @@ dsh plugin --profile <name> add ./dsh-net-doctor-0.3.2.tgz
 - `net_security` is a surface check, not a penetration test. It detects private-address DNS answers, certificate problems, proxies/VPN adapters and open Wi-Fi; it does not audit hosts or inspect traffic.
 - Rollback is always one command: `netsh interface ip set dns name="<iface>" source=dhcp`.
 - Profile files (`networks.json`) keep the SSIDs you have saved and the DNS for each, under `<DSH_HOME>/net-doctor/`. They never leave the machine; delete that directory to forget them.
+- When you supply DNS explicitly to a profile, only public addresses are accepted (private/reserved are rejected). Applying a saved profile that contains a private DNS returns a warning instead of blocking, because campus intranet DNS legitimately uses private ranges.
 
 ## Limitations
 

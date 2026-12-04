@@ -182,7 +182,6 @@ window.__ModuleLoader__.load({
       const [security, setSecurity] = useState(null)
       const [tune, setTune] = useState(null)
       const [featureBusy, setFeatureBusy] = useState('')
-      const lastAuto = useRef(0)
 
       const loadConfig = useCallback(async () => {
         const r = await jfetch(API_CONFIG)
@@ -223,16 +222,16 @@ window.__ModuleLoader__.load({
         loadStatus(true)
       }, [loadStatus])
 
-      // 自动切换接入：只在「DNS 解析失败」时触发，5 分钟冷却；会弹 UAC
+      // 自动切换接入：只在「DNS 解析失败」时触发，5 分钟冷却持久化到 config（关面板再开不重置）
       const firstRun = useRef(true)
       useEffect(() => {
         if (!cfg.autoSwitch || !status?.ok) return
         if (firstRun.current) { firstRun.current = false; return }
         if (!status.dns?.resolveFailed) return
-        if (Date.now() - lastAuto.current < 5 * 60_000) return
-        lastAuto.current = Date.now()
+        if (Date.now() - Number(cfg.lastAutoAt || 0) < 5 * 60_000) return
+        jfetch(`${API_CONFIG}?lastAutoAt=${Date.now()}`, { method: 'POST' }, 10000).catch(() => {})
         applyNow('自动切换：DNS 解析失败')
-      }, [status, cfg.autoSwitch, applyNow])
+      }, [status, cfg.autoSwitch, cfg.lastAutoAt, applyNow])
 
       const rollback = async () => {
         setBusy('rollback')
@@ -281,8 +280,10 @@ window.__ModuleLoader__.load({
         setFeatureBusy('apply-profile')
         setNotice('')
         const r = await jfetch(`${API_PROFILE}?action=apply&key=${encodeURIComponent(key)}`, { method: 'POST' }, 200000)
-        if (r?.ok) setNotice(`已套用档案 ${key} → ${(r.servers || []).join(', ') || '未知'}`)
-        else setErr(`套用档案失败：${r?.error || '未知错误'}`)
+        if (r?.ok) {
+          const warn = (r.warnings || []).length ? `（注意：${r.warnings.join('；')}）` : ''
+          setNotice(`已套用档案 ${key} → ${(r.servers || []).join(', ') || '未知'}${warn}`)
+        } else setErr(`套用档案失败：${r?.error || '未知错误'}`)
         setFeatureBusy('')
         loadStatus(true)
       }
@@ -403,6 +404,9 @@ window.__ModuleLoader__.load({
                     : '无',
                   ok: profile.current.saved ? profile.current.saved.matches : null,
                 }),
+                (profile.corruptBackups || []).length
+                  ? h('div', { style: { ...S.sub, marginTop: '4px' } }, `有 ${profile.corruptBackups.length} 个损坏备份：${profile.corruptBackups[0]}`)
+                  : null,
               )
             : h('div', { style: S.sub }, profile?.error ? `读取失败：${profile.error}` : '读取中…'),
           h('div', { style: { ...S.row, marginTop: '8px' } },
