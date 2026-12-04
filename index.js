@@ -54,7 +54,9 @@ const textOutput = {
 
 // ── 配置 ─────────────────────────────────────────────────
 
-const CONFIG_DIR = join(homedir(), '.dsh', 'net-doctor')
+// 数据目录跟着 DSH_HOME 走：第二实例/测试实例各用各的，不串主实例的数据。
+const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
+const CONFIG_DIR = join(DSH_HOME, 'net-doctor')
 const CONFIG_PATH = join(CONFIG_DIR, 'config.json')
 const PROFILE_PATH = join(CONFIG_DIR, 'networks.json')
 const DEFAULTS = {
@@ -358,6 +360,7 @@ function renderCheckText(data) {
   const wifi = data.wifi
   lines.push(`🩺 网络体检 · ${new Date(data.ts).toLocaleString('zh-CN', { hour12: false })}`)
   lines.push(`目标：${data.host}:443`)
+  lines.push(`数据目录：${CONFIG_DIR}`)
   lines.push('')
   lines.push('[链路]')
   lines.push(`  网关 ${gw.ip ?? '未探测到'}   RTT ${fmt(gw.avg, 'ms')}   丢包 ${fmt(gw.lost, `/${gw.sample}`)}`)

@@ -42,8 +42,8 @@ dsh plugin --profile <name> add dsh-net-doctor
 Or from a tarball:
 
 ```sh
-pnpm pack            # produces dsh-net-doctor-0.3.0.tgz
-dsh plugin --profile <name> add ./dsh-net-doctor-0.3.0.tgz
+pnpm pack            # produces dsh-net-doctor-0.3.1.tgz
+dsh plugin --profile <name> add ./dsh-net-doctor-0.3.1.tgz
 ```
 
 ## Security notes
