@@ -182,6 +182,8 @@ window.__ModuleLoader__.load({
       const [security, setSecurity] = useState(null)
       const [tune, setTune] = useState(null)
       const [featureBusy, setFeatureBusy] = useState('')
+      // 提权类操作共用一个闸：apply / rollback / 套用档案 任一进行中，其余直接跳过
+      const uacBusy = useRef(false)
 
       const loadConfig = useCallback(async () => {
         const r = await jfetch(API_CONFIG)
@@ -195,7 +197,15 @@ window.__ModuleLoader__.load({
           setStatus(r)
           setErr('')
         } else {
-          setErr(r?.error || '体检失败')
+          // 页面刚起 / Host 还没热时偶发失败：退避后重试一次（短超时），别让面板停在「读取中」
+          await new Promise((res) => setTimeout(res, 400))
+          const retry = await jfetch(API_STATUS, {}, 10000)
+          if (retry?.ok) {
+            setStatus(retry)
+            setErr('')
+          } else {
+            setErr(r?.error || '体检失败')
+          }
         }
         setLoading(false)
       }, [])
@@ -213,12 +223,26 @@ window.__ModuleLoader__.load({
       }, [cfg.autoCheck, cfg.autoCheckSec, loadStatus])
 
       const applyNow = useCallback(async (why) => {
+        // 手动「应用 DNS」与自动切换可能同时触发：只放一个提权进程过去，别叠两个 UAC
+        if (uacBusy.current) return
+        uacBusy.current = true
         setBusy('apply')
         setNotice('')
-        const r = await jfetch(API_APPLY, { method: 'POST' }, 200000)
-        if (r?.ok) setNotice(`${why}：已切换 → ${(r.servers || []).join(', ') || '未知'}`)
-        else setErr(`切换未完全成功：${r?.error || '未知错误'}${r?.servers ? `；当前读到 ${r.servers.join(', ')}` : ''}`)
-        setBusy('')
+        try {
+          const r = await jfetch(API_APPLY, { method: 'POST' }, 200000)
+          if (r?.ok) {
+            setNotice(`${why}：已切换 → ${(r.servers || []).join(', ') || '未知'}`)
+            // 冷却只在真的动作完成后才落库；被闸挡住的调用不该白烧 5 分钟
+            if (String(why).startsWith('自动切换')) {
+              jfetch(`${API_CONFIG}?lastAutoAt=${Date.now()}`, { method: 'POST' }, 10000).catch(() => {})
+            }
+          } else {
+            setErr(`切换未完全成功：${r?.error || '未知错误'}${r?.servers ? `；当前读到 ${r.servers.join(', ')}` : ''}`)
+          }
+        } finally {
+          uacBusy.current = false
+          setBusy('')
+        }
         loadStatus(true)
       }, [loadStatus])
 
@@ -229,17 +253,23 @@ window.__ModuleLoader__.load({
         if (firstRun.current) { firstRun.current = false; return }
         if (!status.dns?.resolveFailed) return
         if (Date.now() - Number(cfg.lastAutoAt || 0) < 5 * 60_000) return
-        jfetch(`${API_CONFIG}?lastAutoAt=${Date.now()}`, { method: 'POST' }, 10000).catch(() => {})
         applyNow('自动切换：DNS 解析失败')
       }, [status, cfg.autoSwitch, cfg.lastAutoAt, applyNow])
 
       const rollback = async () => {
+        // 与 apply / 套用档案共用闸：UAC 一次只跑一个
+        if (uacBusy.current) return
+        uacBusy.current = true
         setBusy('rollback')
         setNotice('')
-        const r = await jfetch(API_ROLLBACK, { method: 'POST' }, 200000)
-        if (r?.ok) setNotice(`已回滚到 DHCP：${(r.servers || []).join(', ') || '未读取到'}`)
-        else setErr(`回滚失败：${r?.error || '未知错误'}`)
-        setBusy('')
+        try {
+          const r = await jfetch(API_ROLLBACK, { method: 'POST' }, 200000)
+          if (r?.ok) setNotice(`已回滚到 DHCP：${(r.servers || []).join(', ') || '未读取到'}`)
+          else setErr(`回滚失败：${r?.error || '未知错误'}`)
+        } finally {
+          uacBusy.current = false
+          setBusy('')
+        }
         loadStatus(true)
       }
 
@@ -258,7 +288,11 @@ window.__ModuleLoader__.load({
       }
 
       const loadTune = async () => {
-        const r = await jfetch(API_TUNE, {}, 30000)
+        let r = await jfetch(API_TUNE, {}, 30000)
+        if (!r?.ok) {
+          await new Promise((res) => setTimeout(res, 400))
+          r = await jfetch(API_TUNE, {}, 10000)
+        }
         if (r?.ok) setTune(r)
         else setTune({ key: {}, suggestions: [], error: r?.error || '读取失败' })
       }
@@ -277,14 +311,23 @@ window.__ModuleLoader__.load({
       }
 
       const applyProfile = async (key) => {
+        // 与 apply / 回滚共用闸：UAC 一次只跑一个
+        if (uacBusy.current) return
+        uacBusy.current = true
         setFeatureBusy('apply-profile')
         setNotice('')
-        const r = await jfetch(`${API_PROFILE}?action=apply&key=${encodeURIComponent(key)}`, { method: 'POST' }, 200000)
-        if (r?.ok) {
-          const warn = (r.warnings || []).length ? `（注意：${r.warnings.join('；')}）` : ''
-          setNotice(`已套用档案 ${key} → ${(r.servers || []).join(', ') || '未知'}${warn}`)
-        } else setErr(`套用档案失败：${r?.error || '未知错误'}`)
-        setFeatureBusy('')
+        try {
+          const r = await jfetch(`${API_PROFILE}?action=apply&key=${encodeURIComponent(key)}`, { method: 'POST' }, 200000)
+          if (r?.ok) {
+            const warn = (r.warnings || []).length ? `（注意：${r.warnings.join('；')}）` : ''
+            setNotice(`已套用档案 ${key} → ${(r.servers || []).join(', ') || '未知'}${warn}`)
+          } else {
+            setErr(`套用档案失败：${r?.error || '未知错误'}`)
+          }
+        } finally {
+          uacBusy.current = false
+          setFeatureBusy('')
+        }
         loadStatus(true)
       }
 
@@ -521,7 +564,7 @@ window.__ModuleLoader__.load({
             hint: '只在目标域名和对照域名都解析失败时触发（避免把能用的内网解析切掉）；触发会改 DNS 并弹 UAC，只在面板打开时生效。默认关。',
           }),
           h('div', { style: { ...S.sub, marginTop: '6px', lineHeight: 1.6 } },
-            `当前目标：${cfg.primary} 主 / ${cfg.secondary || '无'} 备（网卡 ${cfg.interfaceName}）`,
+            `当前目标：${cfg.primary} 主 / ${cfg.secondary || '无'} 备（网卡 ${status?.iface || cfg.interfaceName || '自动'}）`,
           ),
         ),
       )

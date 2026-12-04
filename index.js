@@ -67,7 +67,8 @@ const DEFAULTS = {
   lastAutoAt: 0,
   primary: '223.5.5.5',
   secondary: '223.6.6.6',
-  interfaceName: 'WLAN',
+  // 空 = 自动探测默认路由网卡；有线机/中文网卡名机器不会再默认找 WLAN
+  interfaceName: '',
   host: 'api.deepseek.com',
 }
 
@@ -325,7 +326,7 @@ function clearCache() {
 async function collectStatus({ host, iface, fresh = false } = {}) {
   const cfg = readConfig()
   const domain = assertHost(host || cfg.host || 'api.deepseek.com')
-  const ifaceName = assertInterface(iface || cfg.interfaceName)
+  const ifaceName = await resolveInterface(iface)
 
   if (!fresh && cache.data && cache.host === domain && cache.iface === ifaceName && Date.now() - cache.at < CACHE_TTL_MS) {
     return { ...cache.data, cached: true }
@@ -913,7 +914,7 @@ async function proxyVpnStatus() {
   if (!Array.isArray(adapters)) adapters = [adapters]
   const vpnPattern = /tap|wireguard|openvpn|wintun|pptp|l2tp|sstp|ikev2|vpn|clash|sing-box|singbox|utun|tun/i
   const vpns = adapters.filter((a) => vpnPattern.test(String(a.InterfaceDescription || a.Name || '')))
-  const defaultRoute = await runPsSafe("(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceAlias")
+  const defaultRoute = await runPsSafe("(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias")
   return {
     proxyEnabled: proxy?.ProxyEnable === 1,
     proxyServer: proxy?.ProxyServer || null,
@@ -927,7 +928,7 @@ async function proxyVpnStatus() {
 async function securityCheck({ host, iface } = {}) {
   const cfg = readConfig()
   const domain = assertHost(host || cfg.host || 'api.deepseek.com')
-  const ifaceName = assertInterface(iface || cfg.interfaceName)
+  const ifaceName = await resolveInterface(iface)
   const gateway = await getGateway(ifaceName)
   const [tlsInfo, consistency, proxyVpn, wifi] = await Promise.all([
     tlsCheck(domain),
@@ -1003,7 +1004,60 @@ async function tuneCheck(iface) {
 function errStatus(e) {
   const m = String(e?.message ?? e)
   // 参数错误用 400，别让面板把「填错了」显示成「服务端故障」
-  return /不合法|含非法字符|过长|IPv4|host/.test(m) ? 400 : 500
+  return /不合法|含非法字符|过长|IPv4|host|网络档案/.test(m) ? 400 : 500
+}
+
+let autoIfaceCache = { name: '', at: 0 }
+let autoIfacePromise = null
+let cfgIfaceProbe = { value: '', ok: false, at: 0 }
+const AUTO_IFACE_TTL_MS = 120_000
+const CFG_IFACE_TTL_MS = 600_000
+
+async function probeDefaultInterface() {
+  const out = await runPsSafe(
+    "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias",
+    10000,
+  )
+  return String(out || '').trim()
+}
+
+async function isExistingInterface(name) {
+  if (cfgIfaceProbe.value === name && Date.now() - cfgIfaceProbe.at < CFG_IFACE_TTL_MS) {
+    return cfgIfaceProbe.ok
+  }
+  const out = await runPsSafe(
+    `(Get-NetAdapter -Name "${String(name).replace(/"/g, '""')}" -ErrorAction SilentlyContinue | Select-Object -First 1).Name`,
+  )
+  const ok = String(out || '').trim() === name
+  cfgIfaceProbe = { value: name, ok, at: Date.now() }
+  return ok
+}
+
+/**
+ * 网卡名解析：显式 > 配置（且必须真实存在）> 自动探测（TTL 缓存 + 并发去重）> WLAN。
+ * - 旧配置里残留的 "WLAN" 在新机器上可能不存在：校验不过就回落探测
+ * - 探测失败不写缓存，避免一次抖动把进程钉死在 WLAN
+ * - 首屏多条请求同时冷启时只跑一次探测（in-flight 去重）
+ */
+async function resolveInterface(explicit) {
+  if (explicit) return assertInterface(explicit)
+  const cfg = readConfig()
+  if (cfg.interfaceName && (await isExistingInterface(cfg.interfaceName))) {
+    return assertInterface(cfg.interfaceName)
+  }
+  if (autoIfaceCache.name && Date.now() - autoIfaceCache.at < AUTO_IFACE_TTL_MS) {
+    return assertInterface(autoIfaceCache.name)
+  }
+  if (!autoIfacePromise) {
+    autoIfacePromise = probeDefaultInterface()
+      .then((name) => {
+        if (name) autoIfaceCache = { name, at: Date.now() }
+        return name
+      })
+      .finally(() => { autoIfacePromise = null })
+  }
+  const probed = await autoIfacePromise
+  return assertInterface(probed || autoIfaceCache.name || 'WLAN')
 }
 
 // ── HTTP 面板接口 ────────────────────────────────────────
@@ -1078,7 +1132,7 @@ function mountRoutes(server) {
           const url = new URL(req.url ?? '/', 'http://localhost')
           const cfg = readConfig()
           const out = await applyDns({
-            iface: url.searchParams.get('iface') || cfg.interfaceName,
+            iface: await resolveInterface(url.searchParams.get('iface')),
             primary: url.searchParams.get('primary') || cfg.primary,
             secondary: url.searchParams.get('secondary') || cfg.secondary,
           })
@@ -1096,7 +1150,7 @@ function mountRoutes(server) {
         if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
-          const out = await rollbackDns({ iface: url.searchParams.get('iface') || readConfig().interfaceName })
+          const out = await rollbackDns({ iface: await resolveInterface(url.searchParams.get('iface')) })
           return sendJson(res, out)
         } catch (e) {
           return deny(res, String(e?.message ?? e), errStatus(e))
@@ -1120,7 +1174,11 @@ function mountRoutes(server) {
             else if (key === 'autoCheckSec') patch.autoCheckSec = Math.min(600, Math.max(30, Number(raw) || 60))
             else if (key === 'lastAutoAt') patch.lastAutoAt = Math.max(0, Number(raw) || 0)
             else if (key === 'primary' || key === 'secondary') patch[key] = raw ? assertIPv4(raw, key) : ''
-            else if (key === 'interfaceName') patch.interfaceName = assertInterface(raw)
+            else if (key === 'interfaceName') {
+              const v = String(raw ?? '').trim()
+              // 空串 = 回到「自动探测」，别把它硬塞成 WLAN
+              patch.interfaceName = v ? assertInterface(v) : ''
+            }
             else if (key === 'host') patch.host = assertHost(raw)
           }
           return sendJson(res, { ok: true, config: writeConfig(patch) })
@@ -1136,7 +1194,7 @@ function mountRoutes(server) {
         if (!guard(req, res)) return
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
-          const iface = url.searchParams.get('iface') || readConfig().interfaceName
+          const iface = await resolveInterface(url.searchParams.get('iface'))
           if (req.method === 'GET' || req.method === 'HEAD') {
             const current = await currentNetwork(assertInterface(iface))
             return sendJson(res, { ok: true, current, profiles: readProfiles(), corruptBackups: listCorruptBackups() })
@@ -1203,7 +1261,7 @@ function mountRoutes(server) {
         if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
-          const out = await tuneCheck(url.searchParams.get('iface') || readConfig().interfaceName)
+          const out = await tuneCheck(await resolveInterface(url.searchParams.get('iface')))
           return sendJson(res, out)
         } catch (e) {
           return deny(res, String(e?.message ?? e), errStatus(e))
@@ -1275,7 +1333,7 @@ function renderRollbackResult(iface, out) {
 async function doApplyDns(args = {}) {
   if (!IS_WIN) return NOT_WIN
   const cfg = readConfig()
-  const iface = assertInterface(args.interfaceName || cfg.interfaceName)
+  const iface = await resolveInterface(args.interfaceName)
 
   if (args.rollback === true) {
     const out = await rollbackDns({ iface })
@@ -1291,7 +1349,7 @@ async function doApplyDns(args = {}) {
 async function doProfile(args = {}) {
   if (!IS_WIN) return NOT_WIN
   const cfg = readConfig()
-  const iface = assertInterface(args.interfaceName || cfg.interfaceName)
+  const iface = await resolveInterface(args.interfaceName)
   const action = String(args.action || 'show')
 
   if (action === 'list') {
@@ -1376,7 +1434,7 @@ async function doSecurity(args = {}) {
 
 async function doTune(args = {}) {
   if (!IS_WIN) return NOT_WIN
-  const out = await tuneCheck(args.interfaceName)
+  const out = await tuneCheck(await resolveInterface(args.interfaceName))
   return [
     '🔧 网卡稳定性建议',
     `网卡：${out.iface}`,
@@ -1408,7 +1466,7 @@ export function apply(ctx) {
           type: 'object',
           properties: {
             host: { type: 'string', description: '要体检的目标主机，默认 api.deepseek.com' },
-            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+            interfaceName: { type: 'string', description: '网卡名，默认自动探测（默认路由所在网卡）' },
             fresh: { type: 'boolean', description: '跳过 30 秒缓存重新测量，默认 false' },
           },
           additionalProperties: false,
@@ -1446,7 +1504,7 @@ export function apply(ctx) {
           properties: {
             primary: { type: 'string', description: '主 DNS 的 IPv4，默认取插件配置（223.5.5.5）' },
             secondary: { type: 'string', description: '备用 DNS 的 IPv4，默认取插件配置（223.6.6.6）；传空串表示清空备用' },
-            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+            interfaceName: { type: 'string', description: '网卡名，默认自动探测（默认路由所在网卡）' },
             flush: { type: 'boolean', description: '是否刷新 DNS 缓存，默认 true' },
             rollback: { type: 'boolean', description: '回滚到 DHCP 下发的 DNS，默认 false' },
           },
@@ -1467,7 +1525,7 @@ export function apply(ctx) {
             key: { type: 'string', description: 'apply 时的档案 key（通常是 SSID）' },
             primary: { type: 'string', description: 'save 时可选覆盖主 DNS；不传则存当前网络真实读到的 DNS' },
             secondary: { type: 'string', description: 'save 时可选覆盖备用 DNS；不传则存当前网络真实读到的 DNS' },
-            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+            interfaceName: { type: 'string', description: '网卡名，默认自动探测（默认路由所在网卡）' },
           },
           additionalProperties: false,
         },
@@ -1498,7 +1556,7 @@ export function apply(ctx) {
           type: 'object',
           properties: {
             host: { type: 'string', description: '要检查的域名，默认 api.deepseek.com' },
-            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+            interfaceName: { type: 'string', description: '网卡名，默认自动探测（默认路由所在网卡）' },
           },
           additionalProperties: false,
         },
@@ -1513,7 +1571,7 @@ export function apply(ctx) {
         parameters: {
           type: 'object',
           properties: {
-            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+            interfaceName: { type: 'string', description: '网卡名，默认自动探测（默认路由所在网卡）' },
           },
           additionalProperties: false,
         },

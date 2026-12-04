@@ -32,6 +32,7 @@ Status light and last-check time, gateway/DNS/TCP/Wi-Fi cards, DNS timing with a
 - Windows 10/11 (the plugin registers nothing on other platforms)
 - DeepSeek Harness `>=0.2.0 <0.3.0` (declared in `engines.dsh`)
 - Administrator approval for any DNS change; everything else is read-only
+- The NIC defaults to the interface that owns the default route (no longer assumes `WLAN`); override with `interfaceName` when needed
 
 ## Install
 
@@ -42,8 +43,8 @@ dsh plugin --profile <name> add dsh-net-doctor
 Or from a tarball:
 
 ```sh
-pnpm pack            # produces dsh-net-doctor-0.3.3.tgz
-dsh plugin --profile <name> add ./dsh-net-doctor-0.3.3.tgz
+pnpm pack            # produces dsh-net-doctor-0.3.4.tgz
+dsh plugin --profile <name> add ./dsh-net-doctor-0.3.4.tgz
 ```
 
 ## Security notes
