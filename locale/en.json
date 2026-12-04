@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Network doctor",
-    "description": "Checks gateway, internet, DNS, TCP and Wi-Fi health; the sidebar panel shows the diagnosis and can roll back or auto-switch DNS.",
+    "description": "Checks gateway, internet, DNS, TCP and Wi-Fi health; network profiles, speed test, TLS/proxy/VPN security check and adapter stability advice, with one-click DNS switch or rollback.",
     "detail": "docs/DETAIL.md"
   }
 }

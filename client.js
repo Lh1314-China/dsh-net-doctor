@@ -22,6 +22,10 @@ window.__ModuleLoader__.load({
     const API_APPLY = '/__net-doctor/apply'
     const API_ROLLBACK = '/__net-doctor/rollback'
     const API_CONFIG = '/__net-doctor/config'
+    const API_PROFILE = '/__net-doctor/profile'
+    const API_SPEED = '/__net-doctor/speed'
+    const API_SECURITY = '/__net-doctor/security'
+    const API_TUNE = '/__net-doctor/tune'
 
     const jfetch = async (url, opts = {}, timeoutMs = 20000) => {
       const ctrl = new AbortController()
@@ -173,6 +177,11 @@ window.__ModuleLoader__.load({
       const [err, setErr] = useState('')
       const [notice, setNotice] = useState('')
       const [bench, setBench] = useState(null)
+      const [profile, setProfile] = useState(null)
+      const [speed, setSpeed] = useState(null)
+      const [security, setSecurity] = useState(null)
+      const [tune, setTune] = useState(null)
+      const [featureBusy, setFeatureBusy] = useState('')
       const lastAuto = useRef(0)
 
       const loadConfig = useCallback(async () => {
@@ -194,6 +203,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { loadConfig() }, [loadConfig])
       useEffect(() => { loadStatus(true) }, [loadStatus])
+      useEffect(() => { loadProfile(); loadTune() }, [])
 
       // 自动检测：只读，不改任何东西
       useEffect(() => {
@@ -240,6 +250,54 @@ window.__ModuleLoader__.load({
         if (r?.ok) setBench(r.rows || [])
         else setErr(`DNS 对比失败：${r?.error || '未知错误'}`)
         setBusy('')
+      }
+
+      const loadProfile = async () => {
+        const r = await jfetch(API_PROFILE, {}, 30000)
+        if (r?.ok) setProfile(r)
+      }
+
+      const loadTune = async () => {
+        const r = await jfetch(API_TUNE, {}, 30000)
+        if (r?.ok) setTune(r)
+      }
+
+      const saveProfile = async () => {
+        setFeatureBusy('profile')
+        setNotice('')
+        const r = await jfetch(`${API_PROFILE}?action=save`, { method: 'POST' }, 30000)
+        if (r?.ok) {
+          setNotice(`已保存网络档案：${r.key}`)
+          await loadProfile()
+        } else {
+          setErr(`保存档案失败：${r?.error || '未知错误'}`)
+        }
+        setFeatureBusy('')
+      }
+
+      const applyProfile = async (key) => {
+        setFeatureBusy('apply-profile')
+        setNotice('')
+        const r = await jfetch(`${API_PROFILE}?action=apply&key=${encodeURIComponent(key)}`, { method: 'POST' }, 200000)
+        if (r?.ok) setNotice(`已套用档案 ${key} → ${(r.servers || []).join(', ') || '未知'}`)
+        else setErr(`套用档案失败：${r?.error || '未知错误'}`)
+        setFeatureBusy('')
+        loadStatus(true)
+      }
+
+      const runSpeed = async () => {
+        setFeatureBusy('speed')
+        setSpeed(null)
+        const r = await jfetch(`${API_SPEED}?bytes=2000000`, {}, 60000)
+        setSpeed(r)
+        setFeatureBusy('')
+      }
+
+      const runSecurity = async () => {
+        setFeatureBusy('security')
+        const r = await jfetch(API_SECURITY, {}, 60000)
+        setSecurity(r)
+        setFeatureBusy('')
       }
 
       const saveCfg = async (patch) => {
@@ -326,6 +384,101 @@ window.__ModuleLoader__.load({
           h('div', { style: S.cardTitle }, '诊断'),
           (status?.notes || []).map((n, i) => h('div', { key: i, style: S.note }, `· ${n}`)),
           !status ? h('div', { style: S.sub }, '还没有数据') : null,
+        ),
+
+        // 网络档案
+        h('div', { style: S.card },
+          h('div', { style: S.cardTitle }, '网络档案'),
+          profile?.current
+            ? h('div', null,
+                h(KV, { label: '当前网络', value: `${profile.current.ssid || profile.current.key} · ${profile.current.label}` }),
+                h(KV, {
+                  label: '已存档案',
+                  value: profile.current.saved
+                    ? `${(profile.current.saved.dns || []).join(', ')}${profile.current.saved.matches ? '（与当前一致）' : '（与当前不一致）'}`
+                    : '无',
+                  ok: profile.current.saved ? profile.current.saved.matches : null,
+                }),
+              )
+            : h('div', { style: S.sub }, '读取中…'),
+          h('div', { style: { ...S.row, marginTop: '8px' } },
+            h('button', { style: S.btn, disabled: !!featureBusy, onClick: saveProfile }, featureBusy === 'profile' ? '保存中…' : '给当前网络建档'),
+            h('button', { style: S.btn, disabled: !!featureBusy, onClick: loadProfile }, '刷新'),
+          ),
+          profile && Object.keys(profile.profiles || {}).length
+            ? h('div', { style: { marginTop: '8px' } },
+                Object.values(profile.profiles).map((p) => h('div', { key: p.key, style: { ...S.kv, fontSize: '12px' } },
+                  h('span', { style: S.k }, p.key),
+                  h('span', { style: S.v }, (p.dns || []).join(', ')),
+                  h('button', {
+                    style: { ...S.btn, fontSize: '11px', padding: '2px 8px', marginLeft: '6px' },
+                    disabled: !!featureBusy,
+                    onClick: () => applyProfile(p.key),
+                  }, '套用'),
+                )),
+              )
+            : null,
+        ),
+
+        // 速率
+        h('div', { style: S.card },
+          h('div', { style: S.cardTitle }, '速率（手动，消耗流量）'),
+          speed
+            ? (speed.ok
+                ? h('div', null,
+                    h(KV, { label: `下载 ${(speed.receivedBytes / 1024 / 1024).toFixed(2)} MB`, value: `${speed.mbps} Mbps · ${speed.seconds}s`, ok: true }),
+                    h('div', { style: { ...S.sub, marginTop: '4px' } }, '测的是到 speed.cloudflare.com 的下载速率，不代表所有出口'),
+                  )
+                : h(KV, { label: '测速失败', value: speed.error || '未知错误', ok: false }))
+            : h('div', { style: S.sub }, '还没测过。点一下会下载 2MB。'),
+          h('div', { style: { ...S.row, marginTop: '8px' } },
+            h('button', { style: S.btn, disabled: !!featureBusy, onClick: runSpeed }, featureBusy === 'speed' ? '测速中…' : '测 2MB'),
+          ),
+        ),
+
+        // 安全
+        h('div', { style: S.card },
+          h('div', { style: S.cardTitle }, '安全（表面体检）'),
+          security
+            ? h('div', null,
+                h(KV, {
+                  label: 'TLS',
+                  value: security.tls?.ok
+                    ? `${security.tls.issuer || '?'} · ${security.tls.days === null ? '有效期未知' : `${security.tls.days} 天后到期`}`
+                    : `失败：${security.tls?.error || '?'}`,
+                  ok: !!security.tls?.ok,
+                }),
+                h(KV, {
+                  label: 'DNS 一致性',
+                  value: security.dnsConsistency?.verdict || '?',
+                  ok: security.dnsConsistency ? !security.dnsConsistency.suspicious : null,
+                }),
+                h(KV, { label: '系统代理', value: security.proxyVpn?.proxyEnabled ? `开（${security.proxyVpn.proxyServer || ''}）` : '关', ok: security.proxyVpn ? !security.proxyVpn.proxyEnabled : null }),
+                h(KV, { label: 'VPN 网卡', value: security.proxyVpn?.vpnAdapters?.length ? security.proxyVpn.vpnAdapters.map((v) => v.name).join(', ') : '无' }),
+                h(KV, { label: '网络类型', value: security.kindLabel }),
+                (security.risks || []).length
+                  ? h('div', { style: { marginTop: '6px' } },
+                      security.risks.map((r, i) => h('div', { key: i, style: { fontSize: '12px', color: '#c23b3b' } }, `⚠️ ${r}`)),
+                    )
+                  : h('div', { style: { ...S.sub, marginTop: '6px' } }, '没有发现明显表面风险'),
+              )
+            : h('div', { style: S.sub }, '还没检查。检查 TLS 证书、不同 DNS 解析一致性、系统代理/VPN。'),
+          h('div', { style: { ...S.row, marginTop: '8px' } },
+            h('button', { style: S.btn, disabled: !!featureBusy, onClick: runSecurity }, featureBusy === 'security' ? '检查中…' : '安全检查'),
+          ),
+        ),
+
+        // 稳定性
+        h('div', { style: S.card },
+          h('div', { style: S.cardTitle }, '稳定性建议（只读）'),
+          tune
+            ? h('div', null,
+                h(KV, { label: 'MIMO 节能', value: tune.key?.mimo || '—' }),
+                h(KV, { label: '漫游主动性', value: tune.key?.roaming || '—' }),
+                h(KV, { label: '吞吐量助推器', value: tune.key?.booster || '—' }),
+                (tune.suggestions || []).map((s, i) => h('div', { key: i, style: S.note }, `· ${s}`)),
+              )
+            : h('div', { style: S.sub }, '读取中…'),
         ),
 
         // 自动化

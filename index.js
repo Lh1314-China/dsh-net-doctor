@@ -23,6 +23,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Resolver } from 'node:dns'
 import net from 'node:net'
+import tls from 'node:tls'
 import { writeFileSync, readFileSync, rmSync, mkdtempSync, mkdirSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
@@ -55,6 +56,7 @@ const textOutput = {
 
 const CONFIG_DIR = join(homedir(), '.dsh', 'net-doctor')
 const CONFIG_PATH = join(CONFIG_DIR, 'config.json')
+const PROFILE_PATH = join(CONFIG_DIR, 'networks.json')
 const DEFAULTS = {
   autoCheck: true,
   autoCheckSec: 60,
@@ -236,6 +238,7 @@ async function wifiInfo() {
     rssi: pick([/^\s*Rssi\s*:\s*(.+)$/m]),
     rate: pick([/^\s*Receive rate \(Mbps\)\s*:\s*(.+)$/m, /^\s*接收速率.*:\s*(.+)$/m]),
     radio: pick([/^\s*Radio type\s*:\s*(.+)$/m, /^\s*无线电类型\s*:\s*(.+)$/m]),
+    authentication: pick([/^\s*Authentication\s*:\s*(.+)$/m, /^\s*身份验证\s*:\s*(.+)$/m]),
   }
 }
 
@@ -544,6 +547,307 @@ async function rollbackDns({ iface } = {}) {
   }
 }
 
+// ── 网络档案（校园 / 家庭 / 热点 / 公共）──────────────
+
+function readProfiles() {
+  try {
+    const raw = JSON.parse(readFileSync(PROFILE_PATH, 'utf8'))
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeProfiles(profiles) {
+  try {
+    mkdirSync(CONFIG_DIR, { recursive: true })
+    writeFileSync(PROFILE_PATH, JSON.stringify(profiles, null, 2), 'utf8')
+  } catch (e) {
+    throw new Error(`档案写盘失败：${e?.message ?? e}`)
+  }
+  return profiles
+}
+
+const NETWORK_LABELS = {
+  campus: '校园网（802.1X/企业认证）',
+  home: '家庭网络',
+  hotspot: '手机热点',
+  public: '公共网络（开放）',
+  wifi: 'Wi-Fi',
+  unknown: '未知网络',
+}
+
+function classifyNetwork({ wifi, gateway } = {}) {
+  const ssid = String(wifi?.ssid || '')
+  const auth = String(wifi?.authentication || '')
+  if (/enterprise|802\.1x|eap/i.test(auth)) return 'campus'
+  if (/^open$|none/i.test(auth)) return 'public'
+  if (/iphone|androidap|hotspot|personal hotspot|个人热点|热点|redmi|huawei|xiaomi|oppo|vivo|realme/i.test(ssid)) return 'hotspot'
+  if (/^(192\.168\.|10\.0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(gateway || ''))) return 'home'
+  if (ssid) return 'wifi'
+  return 'unknown'
+}
+
+async function currentNetwork(iface) {
+  const ifaceName = assertInterface(iface)
+  const [wifi, dns, gateway] = await Promise.all([wifiInfo(), dnsConfig(ifaceName), getGateway(ifaceName)])
+  const kind = classifyNetwork({ wifi, gateway })
+  const key = String(wifi.ssid || gateway || ifaceName).trim()
+  const profiles = readProfiles()
+  const saved = profiles[key] || null
+  return {
+    key,
+    label: NETWORK_LABELS[kind] || NETWORK_LABELS.unknown,
+    kind,
+    ssid: wifi.ssid,
+    authentication: wifi.authentication,
+    gateway,
+    dns: dns.servers,
+    staticDns: dns.static,
+    saved: saved
+      ? {
+          dns: saved.dns || [],
+          updatedAt: saved.updatedAt || null,
+          matches: Array.isArray(saved.dns) && saved.dns.join(',') === dns.servers.join(','),
+        }
+      : null,
+    profileCount: Object.keys(profiles).length,
+  }
+}
+
+async function saveCurrentProfile({ iface, primary, secondary } = {}) {
+  const net = await currentNetwork(assertInterface(iface))
+  const dns = [assertIPv4(primary, 'primary')]
+  if (secondary) dns.push(assertIPv4(secondary, 'secondary'))
+  const profiles = readProfiles()
+  profiles[net.key] = {
+    key: net.key,
+    kind: net.kind,
+    label: net.label,
+    dns,
+    ssid: net.ssid || null,
+    updatedAt: new Date().toISOString(),
+    autoApply: profiles[net.key]?.autoApply === true,
+  }
+  writeProfiles(profiles)
+  return { ok: true, key: net.key, entry: profiles[net.key], count: Object.keys(profiles).length }
+}
+
+async function applyProfile({ iface, key } = {}) {
+  const ifaceName = assertInterface(iface)
+  const profiles = readProfiles()
+  const target = profiles[String(key || '')]
+  if (!target) throw new Error(`没有这个网络档案：${key || '(空)'}`)
+  const dns = Array.isArray(target.dns) ? target.dns : []
+  if (!dns.length) throw new Error(`档案 ${key} 没有 DNS 配置`)
+  const out = await applyDns({ iface: ifaceName, primary: dns[0], secondary: dns[1] || '' })
+  return { ...out, key, applied: dns }
+}
+
+// ── 速率 ────────────────────────────────────────────────
+
+const DEFAULT_SPEED_URL = 'https://speed.cloudflare.com/__down?bytes='
+
+async function speedTest({ bytes = 2_000_000, url, timeoutMs = 30000 } = {}) {
+  const size = Math.min(20_000_000, Math.max(100_000, Number(bytes) || 2_000_000))
+  const target = String(url || `${DEFAULT_SPEED_URL}${size}`)
+  const started = Date.now()
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(target, { signal: ctrl.signal, cache: 'no-store', redirect: 'follow' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    let received = 0
+    const reader = res.body.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      received += value.byteLength
+    }
+    const seconds = (Date.now() - started) / 1000
+    const mbps = seconds > 0 ? (received * 8) / 1e6 / seconds : 0
+    return {
+      ok: true,
+      url: target,
+      requestedBytes: size,
+      receivedBytes: received,
+      seconds: Math.round(seconds * 10) / 10,
+      mbps: Math.round(mbps * 10) / 10,
+    }
+  } catch (e) {
+    return { ok: false, url: target, error: e?.name === 'AbortError' ? '超时' : String(e?.message ?? e) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// ── 安全检查（表面体检，不是渗透测试）────────────────────
+
+function tlsCheck(host, port = 443, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (v) => { if (!done) { done = true; resolve(v) } }
+    const socket = tls.connect({ host, port, servername: host, timeout: timeoutMs }, () => {
+      try {
+        const cert = socket.getPeerCertificate()
+        const validTo = cert?.valid_to ? new Date(cert.valid_to) : null
+        const days = validTo ? Math.round((validTo.getTime() - Date.now()) / 86_400_000) : null
+        finish({
+          ok: true,
+          subject: cert?.subject?.CN || null,
+          issuer: cert?.issuer?.O || cert?.issuer?.CN || null,
+          validTo: cert?.valid_to || null,
+          days,
+        })
+      } catch (e) {
+        finish({ ok: false, error: String(e?.message ?? e) })
+      }
+      socket.destroy()
+    })
+    socket.on('error', (e) => finish({ ok: false, error: e.code || String(e.message) }))
+    socket.on('timeout', () => { socket.destroy(); finish({ ok: false, error: 'timeout' }) })
+  })
+}
+
+const PRIVATE_IP = /^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+
+function isPrivateAddress(ip) {
+  return PRIVATE_IP.test(String(ip || ''))
+}
+
+async function dnsConsistency(domain) {
+  const servers = ['223.5.5.5', '223.6.6.6', '10.128.0.223']
+  const targets = [domain, 'www.baidu.com']
+  const rows = []
+  for (const t of targets) {
+    for (const s of servers) {
+      const r = await dnsProbe(t, s)
+      rows.push({ domain: t, server: s, ok: r.ok, addrs: r.ok ? [...r.addrs].sort() : [], error: r.ok ? null : r.err })
+    }
+  }
+  const privateHits = []
+  for (const row of rows) {
+    for (const ip of row.addrs) {
+      if (isPrivateAddress(ip)) privateHits.push({ domain: row.domain, server: row.server, ip })
+    }
+  }
+  const targetRows = rows.filter((r) => r.domain === domain)
+  const allFailed = targetRows.length > 0 && targetRows.every((r) => !r.ok || !r.addrs.length)
+  // CDN 域名在不同 DNS 上给不同节点是正常调度，不能拿「IP 不一致」当劫持证据。
+  // 真正的危险信号是：解析出私有/保留地址，或所有 DNS 都失败。
+  const suspicious = privateHits.length > 0 || allFailed
+  return {
+    domain,
+    rows,
+    privateHits,
+    allFailed,
+    suspicious,
+    verdict: privateHits.length
+      ? `⚠️ 解析结果含私有/保留地址（${privateHits.map((h) => h.ip).slice(0, 3).join(', ')}），可能被劫持`
+      : allFailed
+        ? '⚠️ 目标域名在所有 DNS 上解析失败'
+        : '正常（不同 DNS 给不同 CDN 节点属正常调度）',
+  }
+}
+
+async function proxyVpnStatus() {
+  const proxyJson = await runPsSafe(
+    "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' | Select-Object ProxyEnable,ProxyServer,AutoConfigURL | ConvertTo-Json -Compress",
+  )
+  let proxy = null
+  try { proxy = JSON.parse(proxyJson || 'null') } catch { proxy = null }
+  const adapterJson = await runPsSafe(
+    "Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object Name,InterfaceDescription,LinkSpeed | ConvertTo-Json -Compress",
+  )
+  let adapters = []
+  try { adapters = JSON.parse(adapterJson || '[]') } catch { adapters = [] }
+  if (!Array.isArray(adapters)) adapters = [adapters]
+  const vpnPattern = /tap|wireguard|openvpn|wintun|pptp|l2tp|sstp|ikev2|vpn|clash|sing-box|singbox|utun|tun/i
+  const vpns = adapters.filter((a) => vpnPattern.test(String(a.InterfaceDescription || a.Name || '')))
+  const defaultRoute = await runPsSafe("(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceAlias")
+  return {
+    proxyEnabled: proxy?.ProxyEnable === 1,
+    proxyServer: proxy?.ProxyServer || null,
+    autoConfigUrl: proxy?.AutoConfigURL || null,
+    vpnAdapters: vpns.map((a) => ({ name: a.Name, desc: a.InterfaceDescription })),
+    defaultRouteIf: defaultRoute || null,
+    defaultRouteViaVpn: vpns.some((a) => a.Name === defaultRoute),
+  }
+}
+
+async function securityCheck({ host, iface } = {}) {
+  const cfg = readConfig()
+  const domain = String(host || cfg.host || 'api.deepseek.com').trim()
+  const ifaceName = assertInterface(iface || cfg.interfaceName)
+  const gateway = await getGateway(ifaceName)
+  const [tlsInfo, consistency, proxyVpn, wifi] = await Promise.all([
+    tlsCheck(domain),
+    dnsConsistency(domain),
+    proxyVpnStatus(),
+    wifiInfo(),
+  ])
+  const kind = classifyNetwork({ wifi, gateway })
+  const risks = []
+  if (!tlsInfo.ok) risks.push(`TLS 连接失败：${tlsInfo.error}`)
+  else if (tlsInfo.days !== null && tlsInfo.days < 0) risks.push('证书已过期')
+  else if (tlsInfo.days !== null && tlsInfo.days < 14) risks.push(`证书将在 ${tlsInfo.days} 天后过期`)
+  if (consistency.suspicious) risks.push(consistency.verdict.replace(/^⚠️\s*/, ''))
+  if (proxyVpn.proxyEnabled) risks.push('系统代理已开启（流量经过本地代理）')
+  if (kind === 'public') risks.push('当前是开放 Wi-Fi，未加密，避免敏感操作')
+  return {
+    ok: true,
+    host: domain,
+    iface: ifaceName,
+    kind,
+    kindLabel: NETWORK_LABELS[kind] || NETWORK_LABELS.unknown,
+    tls: tlsInfo,
+    dnsConsistency: consistency,
+    proxyVpn,
+    risks,
+    safe: risks.length === 0,
+  }
+}
+
+// ── 网卡稳定性建议（只读）────────────────────────────────
+
+async function tuneCheck(iface) {
+  const ifaceName = assertInterface(iface)
+  const advJson = await runPsSafe(
+    `Get-NetAdapterAdvancedProperty -Name "${ifaceName}" -ErrorAction SilentlyContinue | Select-Object DisplayName,DisplayValue | ConvertTo-Json -Compress`,
+  )
+  let adv = []
+  try { adv = JSON.parse(advJson || '[]') } catch { adv = [] }
+  if (!Array.isArray(adv)) adv = [adv]
+  const find = (re) => adv.find((a) => re.test(String(a.DisplayName || '')))
+  const mimo = find(/MIMO|节能模式|功率模式/i)
+  const roam = find(/漫游|Roaming/i)
+  const booster = find(/吞吐|Throughput/i)
+  const apsd = find(/U-APSD/i)
+  const suggestions = []
+  if (mimo && /自动|auto/i.test(String(mimo.DisplayValue))) {
+    suggestions.push('MIMO 节能是「自动」：插电场景可改「无 SMPS」，减少吞吐波动（略增耗电）')
+  }
+  if (roam && (/高|High/i.test(String(roam.DisplayValue)) || /^\s*[34]\s*\./.test(String(roam.DisplayValue)))) {
+    suggestions.push('漫游主动性偏高：固定位置使用时调低，减少无故重连')
+  }
+  if (booster && /禁用|Disable/i.test(String(booster.DisplayValue))) {
+    suggestions.push('吞吐量助推器关闭：信号好可开；弱网时反而可能更抖')
+  }
+  if (!suggestions.length) suggestions.push('网卡高级设置没有明显可调项')
+  return {
+    ok: true,
+    iface: ifaceName,
+    advanced: adv.map((a) => ({ name: a.DisplayName, value: a.DisplayValue })).slice(0, 40),
+    key: {
+      mimo: mimo?.DisplayValue || null,
+      roaming: roam?.DisplayValue || null,
+      booster: booster?.DisplayValue || null,
+      uapsd: apsd?.DisplayValue || null,
+    },
+    suggestions,
+  }
+}
+
 // ── HTTP 面板接口 ────────────────────────────────────────
 
 const sendJson = (res, data, status = 200) => {
@@ -666,6 +970,86 @@ function mountRoutes(server) {
         }
       },
     }),
+    server.register({
+      kind: 'exact',
+      path: '/__net-doctor/profile',
+      handler: async (req, res) => {
+        if (!guard(req, res)) return
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const iface = url.searchParams.get('iface') || readConfig().interfaceName
+          if (req.method === 'GET' || req.method === 'HEAD') {
+            const current = await currentNetwork(assertInterface(iface))
+            return sendJson(res, { ok: true, current, profiles: readProfiles() })
+          }
+          if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          const action = url.searchParams.get('action') || 'save'
+          if (action === 'save') {
+            const out = await saveCurrentProfile({
+              iface,
+              primary: url.searchParams.get('primary') || readConfig().primary,
+              secondary: url.searchParams.get('secondary') ?? readConfig().secondary,
+            })
+            return sendJson(res, out)
+          }
+          if (action === 'apply') {
+            const out = await applyProfile({ iface, key: url.searchParams.get('key') })
+            return sendJson(res, out)
+          }
+          return deny(res, 'unknown action', 400)
+        } catch (e) {
+          return deny(res, String(e?.message ?? e), 500)
+        }
+      },
+    }),
+    server.register({
+      kind: 'exact',
+      path: '/__net-doctor/speed',
+      handler: async (req, res) => {
+        if (!guard(req, res)) return
+        if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const out = await speedTest({ bytes: Number(url.searchParams.get('bytes')) || 2_000_000 })
+          return sendJson(res, out)
+        } catch (e) {
+          return deny(res, String(e?.message ?? e), 500)
+        }
+      },
+    }),
+    server.register({
+      kind: 'exact',
+      path: '/__net-doctor/security',
+      handler: async (req, res) => {
+        if (!guard(req, res)) return
+        if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const out = await securityCheck({
+            host: url.searchParams.get('host') || undefined,
+            iface: url.searchParams.get('iface') || undefined,
+          })
+          return sendJson(res, out)
+        } catch (e) {
+          return deny(res, String(e?.message ?? e), 500)
+        }
+      },
+    }),
+    server.register({
+      kind: 'exact',
+      path: '/__net-doctor/tune',
+      handler: async (req, res) => {
+        if (!guard(req, res)) return
+        if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const out = await tuneCheck(url.searchParams.get('iface') || readConfig().interfaceName)
+          return sendJson(res, out)
+        } catch (e) {
+          return deny(res, String(e?.message ?? e), 500)
+        }
+      },
+    }),
   ]
 }
 
@@ -744,6 +1128,113 @@ async function doApplyDns(args = {}) {
   return renderApplyResult(iface, out)
 }
 
+async function doProfile(args = {}) {
+  if (!IS_WIN) return NOT_WIN
+  const cfg = readConfig()
+  const iface = assertInterface(args.interfaceName || cfg.interfaceName)
+  const action = String(args.action || 'show')
+
+  if (action === 'list') {
+    const profiles = readProfiles()
+    const keys = Object.keys(profiles)
+    if (!keys.length) return '还没有保存任何网络档案。'
+    return [
+      '已保存的网络档案：',
+      ...keys.map((k) => {
+        const p = profiles[k]
+        const when = p.updatedAt ? `更新于 ${String(p.updatedAt).slice(0, 16).replace('T', ' ')}` : ''
+        return `  ${k}  ${p.label || p.kind || ''}  DNS: ${(p.dns || []).join(', ') || '(无)'}  ${when}`
+      }),
+    ].join('\n')
+  }
+
+  if (action === 'save') {
+    const out = await saveCurrentProfile({
+      iface,
+      primary: args.primary || cfg.primary,
+      secondary: args.secondary ?? cfg.secondary,
+    })
+    return [
+      `已保存网络档案：${out.key}`,
+      `类型：${out.entry.label}`,
+      `DNS：${out.entry.dns.join(', ')}`,
+      `当前共 ${out.count} 个档案。`,
+    ].join('\n')
+  }
+
+  if (action === 'apply') {
+    const out = await applyProfile({ iface, key: args.key })
+    return `${renderApplyResult(iface, out)}\n档案：${out.key}`
+  }
+
+  const net = await currentNetwork(iface)
+  const lines = [
+    `当前网络：${net.ssid || net.key}`,
+    `类型：${net.label}`,
+    `网关：${net.gateway || '未探测到'}`,
+    `DNS：${net.dns.join(', ') || '未读取到'}（${net.staticDns ? '静态' : 'DHCP'}）`,
+  ]
+  if (net.saved) lines.push(`已存档案：${net.saved.dns.join(', ')}（${net.saved.matches ? '与当前一致' : '与当前不一致'}）`)
+  else lines.push('这个网络还没有档案。')
+  return lines.join('\n')
+}
+
+async function doSpeed(args = {}) {
+  if (!IS_WIN) return NOT_WIN
+  const out = await speedTest({ bytes: args.bytes })
+  if (!out.ok) return `测速失败：${out.error}`
+  return [
+    `📶 下载测速 · ${out.url}`,
+    `收到 ${(out.receivedBytes / 1024 / 1024).toFixed(2)} MB / ${out.seconds}s`,
+    `速率：${out.mbps} Mbps`,
+  ].join('\n')
+}
+
+async function doSecurity(args = {}) {
+  if (!IS_WIN) return NOT_WIN
+  const out = await securityCheck({ host: args.host, iface: args.interfaceName })
+  const t = out.tls
+  return [
+    '🛡️ 表面安全体检',
+    `网络：${out.kindLabel}（${out.iface}）`,
+    '',
+    '[TLS]',
+    t.ok
+      ? `  ${out.host} 证书：${t.subject || '?'} · 颁发者 ${t.issuer || '?'} · ${t.days === null ? '有效期未知' : `${t.days} 天后到期`}`
+      : `  连接失败：${t.error}`,
+    '',
+    '[DNS 一致性]',
+    ...out.dnsConsistency.rows.map((r) => `  ${r.domain.padEnd(18)} ${r.server.padEnd(13)} ${r.ok ? r.addrs.join(', ') : `失败（${r.error}）`}`),
+    `  判定：${out.dnsConsistency.verdict}`,
+    '',
+    '[代理 / VPN]',
+    `  系统代理：${out.proxyVpn.proxyEnabled ? `开（${out.proxyVpn.proxyServer || ''}）` : '关'}`,
+    `  自动配置：${out.proxyVpn.autoConfigUrl || '无'}`,
+    `  VPN 网卡：${out.proxyVpn.vpnAdapters.length ? out.proxyVpn.vpnAdapters.map((v) => v.name).join(', ') : '无'}`,
+    `  默认路由：${out.proxyVpn.defaultRouteIf || '?'}${out.proxyVpn.defaultRouteViaVpn ? '（走 VPN）' : ''}`,
+    '',
+    '[判断]',
+    ...(out.risks.length ? out.risks.map((r) => `  ⚠️ ${r}`) : ['  · 没有发现明显表面风险']),
+  ].join('\n')
+}
+
+async function doTune(args = {}) {
+  if (!IS_WIN) return NOT_WIN
+  const out = await tuneCheck(args.interfaceName)
+  return [
+    '🔧 网卡稳定性建议',
+    `网卡：${out.iface}`,
+    '',
+    `  MIMO 节能：${out.key.mimo ?? '?'}`,
+    `  漫游主动性：${out.key.roaming ?? '?'}`,
+    `  吞吐量助推器：${out.key.booster ?? '?'}`,
+    `  U-APSD：${out.key.uapsd ?? '?'}`,
+    '',
+    '[建议]',
+    ...out.suggestions.map((s) => `  · ${s}`),
+  ].join('\n')
+}
+
 export function apply(ctx) {
   if (!IS_WIN) {
     // 非 Windows 不注册工具和路由，避免面板显示一堆「不可用」却不说原因
@@ -808,6 +1299,71 @@ export function apply(ctx) {
         output: textOutput,
         async execute(args) {
           return { text: await doApplyDns(args ?? {}) }
+        },
+      },
+      {
+        name: 'net_profile',
+        description: '网络档案：识别当前网络类型（校园/家庭/热点/公共），保存当前网络的 DNS；action=apply 时套用某个已存档案（需要 UAC）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['show', 'list', 'save', 'apply'], description: '默认 show' },
+            key: { type: 'string', description: 'apply 时的档案 key（通常是 SSID）' },
+            primary: { type: 'string', description: 'save 时的主 DNS，默认取插件配置' },
+            secondary: { type: 'string', description: 'save 时的备用 DNS，默认取插件配置' },
+            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+          },
+          additionalProperties: false,
+        },
+        output: textOutput,
+        async execute(args) {
+          return { text: await doProfile(args ?? {}) }
+        },
+      },
+      {
+        name: 'net_speed',
+        description: '实测下载速率（默认从 Cloudflare 下载 2MB 测 Mbps），会消耗流量，手动触发。',
+        parameters: {
+          type: 'object',
+          properties: {
+            bytes: { type: 'number', description: '下载字节数，默认 2000000（2MB）' },
+          },
+          additionalProperties: false,
+        },
+        output: textOutput,
+        async execute(args) {
+          return { text: await doSpeed(args ?? {}) }
+        },
+      },
+      {
+        name: 'net_security',
+        description: '表面安全体检：TLS 证书、不同 DNS 解析一致性、系统代理/VPN 网卡、开放 Wi-Fi 风险。只读。',
+        parameters: {
+          type: 'object',
+          properties: {
+            host: { type: 'string', description: '要检查的域名，默认 api.deepseek.com' },
+            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+          },
+          additionalProperties: false,
+        },
+        output: textOutput,
+        async execute(args) {
+          return { text: await doSecurity(args ?? {}) }
+        },
+      },
+      {
+        name: 'net_tune',
+        description: '网卡稳定性建议：读 MIMO 省电、漫游主动性、吞吐量助推器等高级设置，给出可调项；只读。',
+        parameters: {
+          type: 'object',
+          properties: {
+            interfaceName: { type: 'string', description: '网卡名，默认 WLAN' },
+          },
+          additionalProperties: false,
+        },
+        output: textOutput,
+        async execute(args) {
+          return { text: await doTune(args ?? {}) }
         },
       },
     ]

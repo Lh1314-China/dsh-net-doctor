@@ -1,7 +1,7 @@
 {
   "name": "dsh-net-doctor",
-  "version": "0.2.0",
-  "description": "Windows network diagnostics for DeepSeek Harness: gateway/DNS/TCP/Wi-Fi checks, DNS benchmark, and one-click DNS switch with UAC.",
+  "version": "0.3.0",
+  "description": "Windows network diagnostics for DeepSeek Harness: health checks, DNS benchmark/switch, network profiles, speed test, TLS/proxy/VPN security check and adapter stability advice.",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -26,9 +26,16 @@
     "network",
     "dns",
     "windows",
-    "diagnostics"
+    "diagnostics",
+    "network-security",
+    "vpn"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lh1314-China/dsh-net-doctor.git"
+  },
+  "homepage": "https://github.com/Lh1314-China/dsh-net-doctor#readme",
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.0 <0.3.0"
